@@ -1,0 +1,25 @@
+name: artx-conpoll
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  conpoll:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: probe jenkins
+        env:
+          JPAT: ${{ secrets.PAT_JENKINS }}
+        run: |
+          set -x
+          echo "IP:"; curl -s -m 10 https://api.ipify.org; echo
+          echo "=== plain /login"
+          curl -s -m 20 -o /tmp/login.html -w "%{http_code} %{size_download}\n" https://ci.enable-technologies.io/login
+          head -c 300 /tmp/login.html; echo
+          echo "=== with Basic PAT"
+          curl -s -m 20 -u "Synixprime:$JPAT" -o /tmp/api.json -w "%{http_code} %{size_download}\n" https://ci.enable-technologies.io/api/json
+          head -c 500 /tmp/api.json; echo
+          echo "=== google header"
+          curl -s -m 20 -D - -o /dev/null https://ci.enable-technologies.io/login | head -20
