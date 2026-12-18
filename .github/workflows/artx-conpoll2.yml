@@ -1,4 +1,4 @@
-name: artx-conpoll2
+name: artx-conpoll3
 on:
   push:
     branches: [main]
